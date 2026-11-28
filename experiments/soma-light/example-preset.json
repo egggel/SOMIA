@@ -1,0 +1,23 @@
+{
+  "seed": "5740029378014370976",
+  "crop": [
+    140,
+    468,
+    96,
+    96
+  ],
+  "settings": {
+    "core_uplift": 0.8,
+    "transition_shift": -0.06,
+    "transition_softness": 0.8,
+    "outer_width": 1,
+    "cell_light": 1,
+    "arc_strength": 2,
+    "group_gain": 7,
+    "halo_fraction": 0.6,
+    "halo_sigma": 3.55,
+    "halo_threshold": 1,
+    "white_noise": 3.5
+  },
+  "noise": true
+}
