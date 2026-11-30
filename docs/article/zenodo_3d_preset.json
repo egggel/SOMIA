@@ -1,0 +1,41 @@
+{
+  "main_revision": "fb204b95f418c09905b93384f2e812524f98daee",
+  "seed": 44,
+  "gain_adu": 62.4455929614027,
+  "background_offset_adu": 10098.91552784135,
+  "axial_sigma_um": 0.7,
+  "z_cutoff_sigma": 6,
+  "settings": {
+    "peak": 0.865,
+    "width": 0.2,
+    "core_fill": 0.45,
+    "blur_px": 0.6,
+    "angular_sd": 0.26,
+    "gain_field_sd": 0.28,
+    "gain_jitter_sd": 0.19,
+    "core_power": 4,
+    "angular_modes": 1,
+    "spatial_blur": false,
+    "grow_somas": false
+  },
+  "placement": {
+    "depth_um": 15.0,
+    "seed": 42,
+    "placement": "sampled from local density behind walls",
+    "requested_seed_spacing_um": 2.35,
+    "input_diameter_cap_um": 5.4,
+    "repositioned_seeds": 390,
+    "max_seed_shift_um": 6.614999999999995,
+    "clipped_boundary_voxels": 74,
+    "scene_shape": [
+      35,
+      799,
+      799
+    ],
+    "focal_somas": 1845,
+    "reference_occupancy_in_corridor": 0.1732253975570408,
+    "corridor_area_um2": 3444.2982
+  },
+  "source_scene": "outputs/zenodo_fish001_more_small_cells/scene.npz",
+  "source_summary": "outputs/zenodo_fish001_counts_soft_local/summary.json"
+}
