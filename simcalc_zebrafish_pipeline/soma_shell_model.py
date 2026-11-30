@@ -43,14 +43,30 @@ def angular_log_modulation(phase,coefficients):
     return value
 
 
-def shell_patch_radius(major, peak_radius, width, blur, *, scale_max=None):
-    extent = peak_radius + 4*width
+def shell_patch_radius(major, peak_radius, width, blur, *, scale_max=None, profile_extent=0.):
+    extent = max(peak_radius + 4*width, profile_extent)
     if scale_max is not None:
         extent = np.maximum(1.1, extent*scale_max)
     return np.ceil(major/2*extent + 3*blur).astype(int) + 2
 
 
-def shell_patch(center_yx,major,minor,angle_deg,ring,fill,blur,*,peak_radius=1.,width=.1,angular_coefficients=None, radial_scale=None, core_power=8):
+def interpolate_radial_rays(rho, phi, radii, curves, *, extend_edge=False):
+    """Interpolate equally spaced radial curves with a smooth periodic angular weight."""
+    angle = np.mod(phi, 2*np.pi)*curves.shape[1]/(2*np.pi)
+    sector = np.floor(angle).astype(int)
+    left = sector % curves.shape[1]
+    right = (left+1) % curves.shape[1]
+    weight = .5-.5*np.cos(np.pi*(angle-sector))
+    upper = np.clip(np.searchsorted(radii, rho, side='right'), 1, len(radii)-1)
+    lower = upper-1
+    fraction = np.clip((rho-radii[lower])/(radii[upper]-radii[lower]), 0, 1)
+    a = (1-fraction)*curves[lower, left]+fraction*curves[upper, left]
+    b = (1-fraction)*curves[lower, right]+fraction*curves[upper, right]
+    value = (1-weight)*a+weight*b
+    return value if extend_edge else np.where(rho > radii[-1], 0., value)
+
+
+def shell_patch(center_yx,major,minor,angle_deg,ring,fill,blur,*,peak_radius=1.,width=.1,angular_coefficients=None, radial_scale=None, core_power=8, core_half_radius=None, radial_profile=None, extend_radial_edge=False):
     """Gaussian shell in elliptical radius rho; rho=1 is annotation mid-shell.
 
     width is pre-blur Gaussian sigma in normalized radius, not physical wall
@@ -58,7 +74,8 @@ def shell_patch(center_yx,major,minor,angle_deg,ring,fill,blur,*,peak_radius=1.,
     """
     theta=np.radians(angle_deg);c,s=np.cos(theta),np.sin(theta)
     scale_max = None if radial_scale is None else np.max(radial_scale)
-    radius = shell_patch_radius(major, peak_radius, width, blur, scale_max=scale_max)
+    extent = 0. if radial_profile is None else radial_profile[0][-1]
+    radius = shell_patch_radius(major, peak_radius, width, blur, scale_max=scale_max, profile_extent=extent)
     origin=np.floor(center_yx).astype(int)-radius;side=2*radius+1
     y,x=np.mgrid[:side,:side].astype(float);y-=center_yx[0]-origin[0];x-=center_yx[1]-origin[1]
     rho=np.sqrt(((x*c+y*s)/(major/2))**2+((-x*s+y*c)/(minor/2))**2)
@@ -67,13 +84,35 @@ def shell_patch(center_yx,major,minor,angle_deg,ring,fill,blur,*,peak_radius=1.,
         phi = np.mod(np.arctan2((-x*s+y*c)/(minor/2), (x*c+y*s)/(major/2)), 2*np.pi)
         angles = np.arange(len(radial_scale))*2*np.pi/len(radial_scale)
         rho = rho / np.interp(phi, angles, radial_scale, period=2*np.pi)
-    shell=np.exp(-.5*((rho-peak_radius)/width)**2)
-    core_scale = max(.7*peak_radius, 1e-5)
-    if core_power != 8:
-        # Keep the radius at half maximum fixed across powers.
-        core_scale *= np.log(2)**(1/8 - 1/core_power)
-    core = np.exp(-(rho/core_scale)**core_power)
-    kernel=(1-fill)*shell+fill*core
+    if radial_profile is None:
+        shell = np.exp(-.5*((rho-peak_radius)/width)**2)
+        if core_half_radius is None:
+            core_scale = max(.7*peak_radius, 1e-5)
+            if core_power != 8:
+                # Keep the historical half-maximum radius fixed across powers.
+                core_scale *= np.log(2)**(1/8 - 1/core_power)
+            core = np.exp(-(rho/core_scale)**core_power)
+        else:
+            core = np.exp(-np.log(2)*(rho/core_half_radius)**core_power)
+        shell_weight, core_weight = 1-fill, fill
+        kernel = shell_weight*shell+core_weight*core
+    else:
+        radii, curve = radial_profile
+        if curve.ndim == 2:
+            if phi is None:
+                phi = np.arctan2((-x*s+y*c)/(minor/2), (x*c+y*s)/(major/2))
+            kernel = interpolate_radial_rays(rho, phi, radii, curve, extend_edge=extend_radial_edge)
+            kernel = gaussian_filter(kernel, blur, mode='constant')
+            return origin, kernel.astype(np.float32), rho<=1
+        # Exact mask pixels may extend past rho=1 after smoothing the ray lengths.
+        kernel = np.interp(rho, radii, curve, right=curve[-1] if extend_radial_edge else 0.)
+        # Keep the radial template intact and modulate only the light near its rim.
+        band = (radii >= .55) & (radii <= 1.35)
+        rim_peak = radii[band][np.argmax(curve[band])]
+        rim_weight = np.exp(-.5*((rho-rim_peak)/width)**2)*np.minimum(rho/.55, 1.)**2
+        shell = kernel*rim_weight
+        core = kernel-shell
+        shell_weight, core_weight = 1., 1.
     if angular_coefficients is not None:
         coefficients=np.asarray(angular_coefficients,float)
         if coefficients.ndim!=2 or coefficients.shape[1]!=2 or not np.isfinite(coefficients).all():
@@ -93,7 +132,7 @@ def shell_patch(center_yx,major,minor,angle_deg,ring,fill,blur,*,peak_radius=1.,
             # Renormalize shell alone, keeping an optional core component fixed.
             modulated_shell=shell*gain
             modulated_shell*=shell.sum()/max(modulated_shell.sum(),1e-300)
-            kernel=(1-fill)*modulated_shell+fill*core
+            kernel=shell_weight*modulated_shell+core_weight*core
     kernel=gaussian_filter(kernel,blur,mode='constant')
     return origin,kernel.astype(np.float32),rho<=1
 

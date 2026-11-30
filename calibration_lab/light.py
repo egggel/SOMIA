@@ -76,8 +76,24 @@ class LightPreview:
         self.normalizer = profile['normalizer']
         self.settings = json.loads(str(profile['settings_json']))['selected']
         self.config = json.loads(str(profile['median_config']))
+        self.radial_profiles = scene.get('soma_radial_profiles')
+        self.radial_radii = profile.get('soma_radial_radii')
+        self.radial_edge_weights = scene.get('soma_radial_edge_weights')
+        self.radial_edge_px = profile.get('soma_radial_edge_px')
+        self.controls = CONTROLS
+        if 'core_half_radius' in self.config:
+            self.controls += (('core_half_radius', 'Радиус половины яркости центра',
+                               .1, 1.2, .001, self.config['core_half_radius'], '× радиус маски'),)
+        if 'emission_blur_px' in self.config:
+            self.controls += (('emission_blur_px', 'Размытие суммарного свечения',
+                               0., 1.5, .05, 0., 'px'),)
+        if self.radial_profiles is not None:
+            self.controls = tuple(control for control in self.controls
+                                  if control[0] not in ('peak', 'width', 'core_fill', 'core_half_radius'))
+            if self.radial_profiles.ndim == 3:
+                self.controls = tuple(control for control in self.controls if control[0] != 'angular_sd')
         self.defaults = {key: self.config.get(key, default)
-                         for key, _, _, _, _, default, _ in CONTROLS}
+                         for key, _, _, _, _, default, _ in self.controls}
         self.seed = int(scene['seed'])
         self.crops = crops
         self.growth_reach = scene.get('growth_reach')
@@ -121,7 +137,7 @@ class LightPreview:
         return dict(shape=self.reference.shape, seed=str(self.seed), noise=self.noise is not None,
                     defaults=self.defaults, crops=self.crops, default_crop=default_crop,
                     controls=[dict(name=key, label=label, min=lo, max=hi, step=step, unit=unit)
-                              for key, label, lo, hi, step, _, unit in CONTROLS],
+                              for key, label, lo, hi, step, _, unit in self.controls],
                     overview=png(self.reference, np.percentile(self.reference, [2, 99]), overview=True))
 
     def light(self, crop, config):
@@ -133,7 +149,8 @@ class LightPreview:
         zone = np.s_[start[0]:stop[0], start[1]:stop[1]]
         scale = None if self.growth_reach is None else light_reaches(self.growth_reach).max(axis=1)
         radius = shell_patch_radius(self.geometry['major_axis_px'], config['peak'], config['width'],
-                                    config.get('blur_px', .6), scale_max=scale)[:, None]
+                                    config.get('blur_px', .6), scale_max=scale,
+                                    profile_extent=0. if self.radial_radii is None else self.radial_radii[-1])[:, None]
         centers = self.centers
         pixels = np.floor(centers)
         keep = np.all((pixels+radius >= start) & (pixels-radius < stop), axis=1)
@@ -148,15 +165,21 @@ class LightPreview:
             remap = np.full(len(centers)+1, -1, dtype=np.int32)
             remap[np.flatnonzero(keep)] = np.arange(keep.sum())
             growth = remap[self.growth_owners[zone]], self.growth_reach[keep]
+        templates = None if self.radial_profiles is None else (self.radial_radii, self.radial_profiles[keep])
+        edges = None if self.radial_edge_weights is None else (self.radial_edge_px, self.radial_edge_weights[keep])
         scene = render_somas(self.allowed[zone], centers[keep]-start,
                              {key: value[keep] for key, value in self.geometry.items()},
                              config | {'grow_somas': False}, self.settings, self.seed,
-                             amplitudes[keep], angles[keep], growth=growth)
+                             amplitudes[keep], angles[keep], growth=growth, radial_templates=templates,
+                             radial_edge_templates=edges)
         signal = scene['signal']
         if mixture is not None:
             signal = effective_blur(signal, .2, .8, mixture[zone])
         light = (signal*self.normalizer
                  *self.edge_gain[zone]*config['amplitude'])
+        if config.get('emission_blur_px', 0.):
+            light = gaussian_filter(light, config['emission_blur_px'], mode='constant')
+            light *= self.allowed[zone]
         dy, dx = [y,x]-start
         return light[dy:dy+h, dx:dx+w]
 
@@ -168,7 +191,7 @@ class LightPreview:
         if not isinstance(supplied, dict):
             raise ValueError('Ожидались параметры свечения.')
         settings = {}
-        for key, _, lo, hi, _, _, _ in CONTROLS:
+        for key, _, lo, hi, _, _, _ in self.controls:
             value = float(supplied.get(key, self.defaults[key]))
             if not min(lo, self.defaults[key]) <= value <= max(hi, self.defaults[key]):
                 raise ValueError('Значение вне диапазона: ' + key)

@@ -122,12 +122,27 @@ def light_strength(field, centers, config, brightness):
     return amplitudes*config.get('shell_flux', .36)/(config['width']*config['peak'])
 
 
-def render_somas(allowed, centers, geom, config, settings, seed, amplitudes, coefficients, *, growth=None):
+def extend_mask_light(kernel, mask, distances_px, falloff):
+    """Extend the local masked signal from its nearest boundary pixel."""
+    if not mask.any():
+        return np.zeros_like(kernel)
+    distance, nearest = distance_transform_edt(~mask, return_indices=True)
+    # The first exterior pixel center is about half a pixel beyond the mask edge.
+    weight = np.interp(np.maximum(distance-.5, 0.), distances_px, falloff, right=0.)
+    outside = np.maximum(kernel[tuple(nearest)], 0.)*weight
+    return np.where(mask, kernel, outside).astype(kernel.dtype, copy=False)
+
+
+def render_somas(allowed, centers, geom, config, settings, seed, amplitudes, coefficients, *,
+                 growth=None, radial_templates=None, radial_edge_templates=None):
     settings = settings | dict(ring_fraction=1., ring_center_fill=config.get('core_fill', 0.),
                                blur_px=config.get('blur_px', .6))
     renderer = partial(shell_patch, width=config['width'], peak_radius=config['peak'])
     if 'core_power' in config:
         renderer = partial(renderer, core_power=config['core_power'])
+    if 'core_half_radius' in config:
+        renderer = partial(renderer, core_half_radius=config['core_half_radius'])
+    clip_radial_light = radial_templates is not None and config.get('mask_radial_light', False)
     metadata = {}
     if growth is None and config.get('grow_somas'):
         owners = grow_somas(allowed, centers, geom)
@@ -135,21 +150,34 @@ def render_somas(allowed, centers, geom, config, settings, seed, amplitudes, coe
     if growth is not None:
         owners, reaches = growth
         scale = light_reaches(reaches)
+        metadata = dict(growth_reach=reaches, growth_limit=np.float32(GROWTH_LIMIT))
+    if growth is not None or radial_templates is not None:
         index_by_center = {tuple(center): index for index, center in enumerate(centers)}
 
-        def grown_patch(center, *args, **kwargs):
+        def configured_patch(center, *args, **kwargs):
             index = index_by_center[tuple(center)]
-            origin, kernel, _ = renderer(center, *args, radial_scale=scale[index], **kwargs)
-            start = np.maximum(origin, 0)
-            end = np.minimum(origin+kernel.shape, allowed.shape)
-            region = tuple(slice(a, b) for a, b in zip(start, end))
-            local = tuple(slice(a-o, b-o) for a, b, o in zip(start, end, origin))
-            mask = np.zeros(kernel.shape, dtype=bool)
-            mask[local] = owners[region] == index
+            if radial_templates is not None:
+                radii, curves = radial_templates
+                kwargs['radial_profile'] = radii, curves[index]
+                kwargs['extend_radial_edge'] = clip_radial_light
+            if growth is None:
+                origin, kernel, mask = renderer(center, *args, **kwargs)
+            else:
+                origin, kernel, _ = renderer(center, *args, radial_scale=scale[index], **kwargs)
+                start = np.maximum(origin, 0)
+                end = np.minimum(origin+kernel.shape, allowed.shape)
+                region = tuple(slice(a, b) for a, b in zip(start, end))
+                local = tuple(slice(a-o, b-o) for a, b, o in zip(start, end, origin))
+                mask = np.zeros(kernel.shape, dtype=bool)
+                mask[local] = owners[region] == index
+            if radial_edge_templates is not None:
+                distances, falloffs = radial_edge_templates
+                kernel = extend_mask_light(kernel, mask, distances, falloffs[index])
+            elif clip_radial_light:
+                kernel = kernel*mask
             return origin, kernel, mask
 
-        patch_renderer = grown_patch
-        metadata = dict(growth_reach=reaches, growth_limit=np.float32(GROWTH_LIMIT))
+        patch_renderer = configured_patch
     else:
         patch_renderer = renderer
     ones = np.ones(allowed.shape, np.float32)
