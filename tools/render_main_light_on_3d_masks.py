@@ -117,13 +117,15 @@ def _load_geometry(slab, scene, output, depth, z_sigma, pixel):
     return labels,z,path
 
 
-def run(checkout, base, slab, output, preset, seed, workers, scene=None, calibration=None, axial_sigma=None):
+def run(checkout, base, slab, output, preset, seed, workers, scene=None, calibration=None, axial_sigma=None, plane_index=1):
     main, photometry, growth = _load_main(checkout.resolve())
     revision = subprocess.check_output(['git','-C',str(checkout),'rev-parse','HEAD'],text=True).strip()
     metadata = json.loads((base/'summary.json').read_text())
     reference, ref_masks, pixel, step, _, borders = read_reference(Path(metadata['reference']))
-    depth = 1.5*step
-    real = reference[1].astype(np.float32)
+    if not 0 <= plane_index < len(reference):
+        raise ValueError("Invalid reference plane index")
+    depth = (plane_index + .5)*step
+    real = reference[plane_index].astype(np.float32)
     output.mkdir(parents=True,exist_ok=True)
     z_sigma = metadata['optics']['psf_sigma_zyx_um'][0] if axial_sigma is None else axial_sigma
     if not np.isfinite(z_sigma) or z_sigma <= 0.:
@@ -164,7 +166,7 @@ def run(checkout, base, slab, output, preset, seed, workers, scene=None, calibra
         if j%5 == 0 or j == len(used):
             print(f'Rendered {j}/{len(used)} sections with main.',flush=True)
 
-    density = gaussian_filter((ref_masks[1]>0).astype(np.float32),17.)
+    density = gaussian_filter((ref_masks[plane_index]>0).astype(np.float32),17.)
     support = (density>.13) | (gaussian_filter((labels[k]>0).astype(np.float32),5.)>.10)
     edge = np.clip(distance_transform_edt(support)/2,0.,1.)
     plane,in_focus,out_of_focus = (edge*a for a in (plane,in_focus,out_of_focus))
@@ -185,10 +187,10 @@ def run(checkout, base, slab, output, preset, seed, workers, scene=None, calibra
     for name,signal in (('plane_2d',plane),('focus_3d',in_focus),('full_3d',full)):
         image = photometry.blend_reference_background(offset+gain*signal+noise_frame,real,weights_xy)
         image = np.rint(np.clip(image,0,65535)).astype(np.uint16)
-        border = borders[1]
+        border = borders[plane_index]
         if border:
-            image[:border],image[-border:] = reference[1,:border],reference[1,-border:]
-            image[:,:border],image[:,-border:] = reference[1,:,:border],reference[1,:,-border:]
+            image[:border],image[-border:] = reference[plane_index,:border],reference[plane_index,-border:]
+            image[:,:border],image[:,-border:] = reference[plane_index,:,:border],reference[plane_index,:,-border:]
         path=output/f'{name}.ome.tif'
         write_ome(path,image[None],acq,pixel)
         np.testing.assert_array_equal(tifffile.imread(path),image)
@@ -225,7 +227,8 @@ if __name__=='__main__':
     parser.add_argument('--calibration',type=Path)
     parser.add_argument('--axial-sigma-um',type=float)
     parser.add_argument('--workers',type=int,default=1)
+    parser.add_argument('--plane-index', type=int, default=1)
     parser.add_argument('--seed',type=int,default=44)
     args=parser.parse_args()
     run(args.checkout,args.base,args.slab,args.output,args.preset,args.seed,args.workers,
-        args.scene,args.calibration,args.axial_sigma_um)
+        args.scene,args.calibration,args.axial_sigma_um,args.plane_index)
