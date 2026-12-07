@@ -1,4 +1,5 @@
 """Reconstruct the static and time-varying layers of a video render."""
+from functools import partial
 import json
 
 import matplotlib
@@ -10,7 +11,8 @@ from glare import redistribute_glare
 from paths import PROFILE
 from render_recorded_bank import REFERENCE_MEDIAN
 from soma_maps import soma_maps
-from optical_layers import add_optical_noise, halo_light, optical_layers
+from optical_layers import HALO_FRACTION, HALO_SIGMA, add_optical_noise, halo_light, optical_layers
+from soma_background import spread_background
 from spatial_amplitude import plane20_reference
 from spatial_baseline import calibrate_baseline
 from training.plane20.photometry import correlated_noise
@@ -27,6 +29,7 @@ def prepare_render(directory):
     reference_path = directory / meta.get('reference_median', REFERENCE_MEDIAN)
     reference_median = tifffile.imread(reference_path)
     optics = meta.get('optical_layers')
+    spread_light = halo_light
 
     base = original.copy()
     if meta['spatial_baseline'] is not None:
@@ -39,8 +42,13 @@ def prepare_render(directory):
     glare = np.zeros_like(base)
     halo_static = None
     if optics is not None:
+        sigma = optics.get('halo_sigma_px', HALO_SIGMA)
+        fraction = optics.get('halo_integrated_fraction', HALO_FRACTION)
         maps, parts, _ = optical_layers(scene, profile, reference_median, maps,
-                                        optics['background_glow_strength'])
+                                        optics['background_glow_strength'],
+                                        halo_sigma_px=sigma, halo_fraction=fraction,
+                                        soma_background=optics.get('soma_background'))
+        spread_light = partial(halo_light, sigma_px=sigma, fraction=fraction)
         diffuse, glare, static_soma, halo_static = parts
         base = sum(parts)
     elif meta['glare'] is not None:
@@ -74,18 +82,22 @@ def prepare_render(directory):
     mask = np.bincount(scene['instance_pixel_index'], minlength=base.size).reshape(base.shape) > 0
     return dict(meta=meta, base=base, maps=maps, diffuse=diffuse, glare=glare, soma=static_soma,
                 corrections=corrections, halo_static=halo_static, modulation=modulation,
-                seeds=seeds, halo_seeds=halo_seeds, mask=mask, background_alone=background_alone)
+                seeds=seeds, halo_seeds=halo_seeds, mask=mask, background_alone=background_alone,
+                spread_light=spread_light)
 
 
 def render_layers(state, source_index):
     base = state['base']
     activity = (state['modulation'][source_index] @ state['maps']).reshape(base.shape)
     clean = activity + base
+    model = (state['meta'].get('optical_layers') or {}).get('soma_background')
+    broad = spread_background(activity, model['sigma_yx_px']) if model else 0.
+    clean += broad
     config = state['meta']['detector_noise']
     seed = state['seeds'][source_index]
     halo, halo_noise = None, None
     if state['halo_static'] is not None:
-        halo_delta = halo_light(activity)
+        halo_delta = state['spread_light'](activity)
         halo = state['halo_static'] + halo_delta
         clean += halo_delta
         halo_seed = state['halo_seeds'][source_index]
@@ -95,7 +107,8 @@ def render_layers(state, source_index):
         unit, _ = correlated_noise(base.shape, seed)
         noise = unit * np.interp(clean, config['intensity_adu'], config['sigma_adu'])
     synthetic = clean + noise
-    total = state['diffuse'].astype(np.float64) + state['glare'] + state['soma'] + activity + noise + state['corrections']
+    total = (state['diffuse'].astype(np.float64) + state['glare'] + state['soma'] +
+             activity + broad + noise + state['corrections'])
     if halo is not None:
         total += halo + halo_noise
         synthetic += halo_noise

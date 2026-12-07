@@ -15,6 +15,7 @@ import tifffile
 from calibrate_dataset_profile import calibrate_profile
 from paths import REPO_ROOT
 from geometry import generate_video_scene
+from pixel_size import pixel_size_yx_um, validate_pixel_size
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -78,7 +79,7 @@ def read_geometry(scene, profile, shape):
                 profile_sha256=hashlib.sha256(profile.read_bytes()).hexdigest())
 
 
-def run_plane(args, reference_plane, reference_tiff, bank, per_plane, output, geometry, environment):
+def run_plane(args, reference_plane, reference_tiff, bank, per_plane, output, geometry, halo, soma_driven_background, environment):
     output.mkdir(parents=True, exist_ok=True)
     seed = args.seed + reference_plane if args.all_planes else args.seed
     print(f'\nRender plane {reference_plane}', flush=True)
@@ -128,6 +129,21 @@ def run_plane(args, reference_plane, reference_tiff, bank, per_plane, output, ge
                        '--activity-sample', sample, '--calibration-only']
         if args.fps is not None:
             render_args.extend(('--source-fps', args.fps))
+        if soma_driven_background:
+            render_args.append('--soma-driven-background')
+        if halo is not None:
+            pitch = halo['pixel_size_yx_um'][str(reference_plane)]
+            pitch_args = ['--pixel-size-um', *pitch] if pitch else []
+            calibration = output/'halo_calibration.json'
+            if not calibration.is_file():
+                run_stage('6/7 Estimate the halo from isolated rises and soma sizes', sys.executable,
+                          HERE/'halo_fit/auto_halo.py',
+                          ['--reference-plane', reference_plane, '--reference-tiff', reference_tiff,
+                           '--reference-dir', reference_dir, '--bank', bank, '--profile', profile,
+                           '--output', calibration, *pitch_args], environment)
+            model = json.loads(calibration.read_text())
+            render_args.extend(('--halo-sigma-px', *model['sigma_px'], '--halo-fraction', model['fraction'],
+                                *pitch_args))
         run_stage('6/7 Fit brightness, soma halos and detector noise', sys.executable,
                   HERE / 'render_recorded_bank.py', render_args, environment)
     report, figures = output/'report', output/'paper_figures'
@@ -151,6 +167,8 @@ def main():
     mode.add_argument('--all-planes', action='store_true', help='Render every selected plane from the common trace bank.')
     parser.add_argument('--planes', type=int, nargs='+', help='Use only these source plane IDs.')
     parser.add_argument('--fps', type=float, help='Rate of TIFF frames, if confirmed. Display defaults to 12.5 otherwise.')
+    parser.add_argument('--pixel-size-um', type=float, nargs='+',
+                        help='Pixel size in micrometres, one value or native Y X. OME metadata is used by default.')
     parser.add_argument('--cells', type=int, help='Maximum scene cell count. Defaults to the reference ROI count, limited by donor capacity.')
     parser.add_argument('--scene', type=Path, help='Reuse this saved synthetic scene and its masks.')
     parser.add_argument('--profile', type=Path, help='Optical profile for the supplied --scene.')
@@ -167,6 +185,10 @@ def main():
                         help='Directory with weights_best.h5 and model_config.json.')
     parser.add_argument('--resume', action='store_true', help='Resume the same run from validated completed stages.')
     args = parser.parse_args()
+    try:
+        override_pitch = validate_pixel_size(args.pixel_size_um) if args.pixel_size_um is not None else None
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.fps is not None and not 3 <= args.fps < float('inf'):
         parser.error('--fps must be finite and at least 3.')
     if args.cells is not None and args.cells < 100:
@@ -206,6 +228,18 @@ def main():
     if output.exists() and not args.resume:
         parser.error('Use a new output folder or --resume to continue the same run.')
 
+    manifest_path = output / 'dataset_manifest.json'
+    stored = json.loads(manifest_path.read_text()) if manifest_path.exists() else None
+    soma_driven_background = stored is None or stored.get('background_model') == 'soma-driven'
+    targets = sources if args.all_planes else (args.reference_plane,)
+    halo = None
+    if stored is None or 'halo' in stored or override_pitch is not None:
+        pitches = {}
+        for plane in targets:
+            pitch = override_pitch or pixel_size_yx_um(sources[plane])
+            pitches[str(plane)] = list(pitch) if pitch else None
+        halo = dict(pixel_size_yx_um=pitches, method='relative to the median soma mask radius')
+
     manifest = dict(sources={str(p): str(path) for p, path in sources.items()},
                     source_fingerprints={str(p): [path.stat().st_size, path.stat().st_mtime_ns]
                                          for p, path in sources.items()},
@@ -218,10 +252,12 @@ def main():
                                        for name in ('weights_best.h5', 'model_config.json')})
     if args.all_planes and geometries:
         manifest['plane_geometries'] = {str(plane): geometry for plane, geometry in geometries.items()}
+    if halo is not None:
+        manifest['halo'] = halo
+    if soma_driven_background:
+        manifest['background_model'] = 'soma-driven'
     output.mkdir(parents=True, exist_ok=True)
-    manifest_path = output / 'dataset_manifest.json'
-    if manifest_path.exists():
-        stored = json.loads(manifest_path.read_text())
+    if stored is not None:
         stored.setdefault('all_planes', False)
         stored.setdefault('activity_seeds', [27, 63, 105])
         stored.setdefault('fixed_geometry', None)
@@ -250,11 +286,10 @@ def main():
         run_stage('2/7 Filter background and build trace bank', sys.executable,
                   CONVERT / 'build_conservative_bank.py', ['--dataset-manifest', manifest_path], environment)
 
-    targets = sources if args.all_planes else (args.reference_plane,)
     for plane in targets:
         plane_output = output / 'planes' / f'plane_{plane}' if args.all_planes else output
         run_plane(args, plane, sources[plane], bank, output / 'per_plane', plane_output,
-                  geometries.get(plane), environment)
+                  geometries.get(plane), halo, soma_driven_background, environment)
 
 
 if __name__ == '__main__':

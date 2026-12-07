@@ -42,7 +42,7 @@ def brightness_statistics(values, black, white):
 
 
 def fit_brightness(base, maps, modulation, source, levels, sigma, noise_fraction, black, white,
-                   halo_filter=None, adaptive=False):
+                   halo_filter=None, adaptive=False, quantile_fallback=False):
     """Apply one brightness mapping to the static scene; activity keeps its ADU scale."""
     rng = np.random.default_rng(264)
     pixels = rng.choice(base.size, min(10000, base.size), replace=False)
@@ -101,6 +101,32 @@ def fit_brightness(base, maps, modulation, source, levels, sigma, noise_fraction
     offset_limit = max(15., .06 * (white - black)) if adaptive else 15.
     final_offset, final_gain = least_squares(
         residual, [0., 1.], bounds=([-offset_limit, .8], [offset_limit, 1.2])).x
+    mapping_method = 'iterative'
+    if quantile_fallback:
+        def fit_error(values):
+            stats = brightness_statistics(simulate(values, train_activity, train_noise), black, white)
+            return (np.mean((np.array(stats['quantiles_adu'])-target)**2) +
+                    (stats['mean_adu']-objective['mean_adu'])**2 +
+                    (stats['std_adu']-objective['std_adu'])**2)
+
+        fitted = pivot + (mapped-pivot)*final_gain + final_offset
+        if fit_error(fitted) > (.1*objective['std_adu'])**2:
+            probabilities = np.linspace(0., 1., 101)
+            values = np.quantile(nominal.astype(float), probabilities)
+            desired = np.quantile(train_reference, probabilities)
+            unique, starts, counts = np.unique(values, return_index=True, return_counts=True)
+            alternative = np.add.reduceat(desired, starts)/counts
+            old_input, old_output, old_mapped = input_anchors, anchors, mapped
+            input_anchors, anchors = unique, alternative
+            mapped = mapped_brightness(nominal, anchors)
+            span = white-black
+            offset, gain = least_squares(
+                residual, [0., 1.], bounds=([-span, .2], [span, 5.])).x
+            if fit_error(pivot+(mapped-pivot)*gain+offset) < fit_error(fitted):
+                final_offset, final_gain = offset, gain
+                mapping_method = 'quantile'
+            else:
+                input_anchors, anchors, mapped = old_input, old_output, old_mapped
     adjusted = (pivot + (mapped_brightness(base, anchors) - pivot) * final_gain + final_offset).astype(np.float32)
     before = simulate(nominal, test_activity, test_noise)
     after = simulate(adjusted.ravel()[pixels], test_activity, test_noise)
@@ -115,6 +141,8 @@ def fit_brightness(base, maps, modulation, source, levels, sigma, noise_fraction
                   validation_improved=errors[1] < errors[0], moment_pivot_adu=pivot,
                   mapping_input_adu=input_anchors.tolist(), mapping_output_adu=anchors.tolist(),
                   fitted_moment_offset_adu=float(final_offset), fitted_moment_gain=float(final_gain))
+    if quantile_fallback:
+        report['mapping_method'] = mapping_method
     return adjusted, report
 
 

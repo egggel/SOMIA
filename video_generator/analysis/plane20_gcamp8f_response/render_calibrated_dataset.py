@@ -2,6 +2,7 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 import json
 from pathlib import Path
 import tempfile
@@ -16,11 +17,12 @@ from calibrate_flash_dynamics import (BLOCK, TILE, calibrated_baselines, dark_we
                                      flash_metrics, grain_metrics, make_gif, mask_matrix,
                                      median_center, raw_signal, read_reference, render_flash_frame,
                                      save_temporal_median, tile_mean)
-from optical_layers import add_optical_noise, halo_light
+from optical_layers import add_optical_noise
 from paper_figures.make_validation_figure import correlation_by_distance, plot
 from render_layers import display_values, prepare_render, render_layers
 from dynamics_metrics import PARAMETERS, spatial_pairs, training_statistics
 from sample_plane20_activity import serializable
+from soma_background import diffuse_tiles, soma_tile_maps
 
 
 def background_windows(annuli, observed, sampled, train, valid_tiles, seed):
@@ -55,6 +57,14 @@ def background_windows(annuli, observed, sampled, train, valid_tiles, seed):
 
 def projections(rows):
     return tuple(np.stack(column) for column in zip(*rows))
+
+
+def soma_diffuse_model(state, shape):
+    model = (state['meta'].get('optical_layers') or {}).get('soma_background')
+    if model is None:
+        return None
+    return partial(diffuse_tiles, tile_model=soma_tile_maps(state['maps'], shape, TILE),
+                   sigma_yx=model['sigma_yx_px'], tile=TILE)
 
 
 def activity_components(sampled, coarse, valid_tiles, centers):
@@ -136,9 +146,13 @@ def main():
         valid_tiles = tile_mean(tissue) > 0
     if not np.any(valid_tiles):
         raise ValueError('No tissue lies within the tile grid for intensity calibration.')
-    annuli = read_reference(meta, source_dir, bank, reference, np.flatnonzero(train), tissue.shape)
-    coarse, diffuse_sources = background_windows(annuli, observed, sampled, train, valid_tiles, args.seed)
-    assert train[np.array(diffuse_sources)].all()
+    scatter = soma_diffuse_model(state, tissue.shape)
+    if scatter is None:
+        annuli = read_reference(meta, source_dir, bank, reference, np.flatnonzero(train), tissue.shape)
+        coarse, diffuse_sources = background_windows(annuli, observed, sampled, train, valid_tiles, args.seed)
+        assert train[np.array(diffuse_sources)].all()
+    else:
+        coarse, diffuse_sources = scatter(sampled), []
     y, x = np.indices(tissue.shape, dtype=np.float32)
     coords = ((y+.5)/TILE-.5, (x+.5)/TILE-.5)
     support = gaussian_filter(tissue.astype(np.float32), 12)
@@ -148,12 +162,12 @@ def main():
     pixels = rng.choice(candidates, min(4500, len(candidates)), replace=False)
     fit_pixels = slice(0, 1400)
 
-    def diffuse(i):
-        return map_coordinates(coarse[i], coords, order=1, mode='nearest')*support
+    def diffuse(field):
+        return map_coordinates(field, coords, order=1, mode='nearest')*support
 
     def signal(values):
         core = (values @ state['maps']).reshape(tissue.shape)
-        halo = halo_light(core)
+        halo = state['spread_light'](core)
         return core+halo, halo
 
     def measure(image, rois=None):
@@ -168,6 +182,8 @@ def main():
 
     activity_parts = activity_components(sampled, coarse, valid_tiles, scene['centers'])
     local, positive, compression, common, regional = activity_parts
+    signals = (local-positive, positive, np.broadcast_to(common, local.shape), regional)
+    background_basis = [coarse] if scatter is None else [scatter(values) for values in signals]
 
     with (tifffile.TiffFile(meta['real_source']) as real,
           ThreadPoolExecutor(max_workers=3) as workers):
@@ -192,13 +208,14 @@ def main():
         def basis(i):
             noise, halo_noise = add_optical_noise(base, state['halo_static'], noise_config['intensity_adu'],
                                                  noise_config['sigma_adu'], state['seeds'][i], state['halo_seeds'][i])
-            return tuple(map(project, (signal(local[i]-positive[i])[0], signal(positive[i])[0],
-                                       signal(np.broadcast_to(common[i], local[i].shape))[0], signal(regional[i])[0],
-                                       diffuse(i), (noise+halo_noise)*noise_factor)))
+            images = [signal(values[i])[0] for values in signals]
+            images.append((noise+halo_noise)*noise_factor)
+            images.extend(diffuse(field[i]) for field in background_basis)
+            return tuple(map(project, images))
 
         print('Measuring optical and activity projections.', flush=True)
         projected = list(workers.map(basis, fit))
-    components = [projections([frame[k] for frame in projected]) for k in range(6)]
+    components = [projections([frame[k] for frame in projected]) for k in range(len(projected[0]))]
     del projected
     ref_tiles, ref_rois, ref_pixels, _ = projections(ref_rows)
     real_pairs = spatial_pairs(reference_centers, rng)
@@ -219,10 +236,15 @@ def main():
     def predict(parameters):
         gain, peak_compression, shared, region, broad, tone, offset, dark_offset = parameters
         gains = (gain*(1-peak_compression*compression[fit]))[:, None]
+        if scatter is None:
+            background = components[5]
+        else:
+            background = tuple(neg+gains*pos+shared*sync+region*local
+                               for neg, pos, sync, local in zip(*components[5:]))
         return tuple(150+tone*(original-150)+offset+dark_offset*weight+negative+gains*positive
                      +shared*common+region*regional+broad*diffuse+noise
                      for original, weight, negative, positive, common, regional, diffuse, noise
-                     in zip(baseline, dark, *components))
+                     in zip(baseline, dark, *components[:4], background, components[4]))
 
     def objective(parameters):
         estimate = statistics(*predict(parameters), synthetic_pairs)
@@ -240,10 +262,12 @@ def main():
     print('Optical parameters', config, flush=True)
     baselines = calibrated_baselines(state, tone, offset, dark_offset)
     modulation = apply_activity_calibration(activity_parts, gain, peak_compression, shared, region)
+    if scatter is not None:
+        coarse = scatter(modulation)
 
     def render(i):
         total, halo = signal(modulation[i])
-        return render_flash_frame(state, i, total, halo, broad*diffuse(i), baselines, correction)
+        return render_flash_frame(state, i, total, halo, broad*diffuse(coarse[i]), baselines, correction)
 
     shown = meta['displayed_source_frames'][:180]
     diagnostic = shown[:args.diagnostic_seconds*3]
@@ -286,6 +310,7 @@ def main():
         plot(figure_data, args.figures/'render_validation', dict(real=f'Plane {plane}', new='Synthetic'))
         config.update(grain_correction=correction, display_range_adu=[low, high],
                       donor_scope=donor_scope,
+                      background_model='soma-driven' if scatter is not None else 'recorded-windows',
                       photometry_fit_frames=fit[fit_optics].tolist(),
                       heldout_photometry_frames=np.flatnonzero(held).tolist(),
                       matched_dynamics_frames=length, diffuse_source_blocks=diffuse_sources,

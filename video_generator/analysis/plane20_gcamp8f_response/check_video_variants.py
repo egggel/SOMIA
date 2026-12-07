@@ -15,10 +15,9 @@ import tifffile
 
 from calibrate_flash_dynamics import (TILE, calibrated_baselines, finish_gif, make_gif, mask_matrix,
                                      raw_signal, read_reference, render_flash_frame, tile_mean)
-from optical_layers import halo_light
 from render_layers import display_values, prepare_render
 from render_calibrated_dataset import (activity_components, apply_activity_calibration,
-                                       background_windows, evaluate)
+                                       background_windows, evaluate, soma_diffuse_model)
 from render_recorded_bank import HERE
 
 
@@ -52,6 +51,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--run', type=Path, default=HERE/'one_pass_plane20_original_masks',
                         help='Completed calibrated run, or its planes/plane_N directory.')
+    parser.add_argument('--samples-dir', type=Path, help='Activity draws to replay with the saved calibration.')
+    parser.add_argument('--metrics-only', action='store_true', help='Measure all frames without exporting GIFs.')
     parser.add_argument('--workers', type=int, default=3)
     args = parser.parse_args()
     if args.workers < 1:
@@ -63,8 +64,8 @@ def main():
     config = json.loads(calibration_path.read_text())
     reference_report = config['comparison']['real']
     fitted_sample = Path(config['activity_sample'])
-    samples = run/'activity_variants_5'
-    if not samples.is_dir():
+    samples = args.samples_dir.resolve() if args.samples_dir else run/'activity_variants_5'
+    if args.samples_dir is None and not samples.is_dir():
         samples = run/'activity_resamples_coordinated'
     paths = sorted(samples.glob('activity_seed_*.npz'),
                    key=lambda path: int(path.stem.rsplit('_', 1)[-1]))
@@ -88,13 +89,15 @@ def main():
         scene = dict(arrays)
     with np.load(meta['profile'], allow_pickle=False) as arrays:
         tissue = arrays['tissue'].astype(bool)
+    scatter = soma_diffuse_model(state, tissue.shape)
     with np.load(bank_path, allow_pickle=False) as bank:
         bank_plane = bank['plane']
         reference = bank_plane == meta['reference_plane']
         ids = bank['mask_id'][reference]
         per_plane = bank_path.parent.parent/'per_plane'
         observed = raw_signal(per_plane, meta['reference_plane'], ids, np.ones(len(ids), dtype=bool))
-        annuli = read_reference(meta, per_plane, bank, reference, np.flatnonzero(train), tissue.shape)
+        if scatter is None:
+            annuli = read_reference(meta, per_plane, bank, reference, np.flatnonzero(train), tissue.shape)
     valid_tiles = tile_mean(tissue) > .7
     if not valid_tiles.any():
         valid_tiles = tile_mean(tissue) > 0
@@ -113,8 +116,10 @@ def main():
     indices = config['reference_gif_frames']
     previews = {indices[i] for i in (0, len(indices)//2, len(indices)-1)}
     transpose = meta.get('transpose_for_display', True)
-    with tifffile.TiffFile(meta['real_source']) as recording:
-        observed_panels = {i: display_values(recording.pages[i].asarray(), low, high, transpose) for i in indices}
+    observed_panels = {}
+    if not args.metrics_only:
+        with tifffile.TiffFile(meta['real_source']) as recording:
+            observed_panels = {i: display_values(recording.pages[i].asarray(), low, high, transpose) for i in indices}
 
     def prepare_activity(path):
         with np.load(path, allow_pickle=False) as arrays:
@@ -130,18 +135,23 @@ def main():
             raise ValueError(f'The sample does not match the saved scene and timeline: {path}')
         light = np.maximum(1+dff, 0)
         sampled = (light/np.median(light, axis=0)-1).astype(np.float32)
-        coarse, blocks = background_windows(annuli, observed, sampled, train, valid_tiles, meta['seed'])
-        if not np.all(train[blocks]):
-            raise ValueError('The diffuse background sampled an evaluation block.')
+        if scatter is None:
+            coarse, blocks = background_windows(annuli, observed, sampled, train, valid_tiles, meta['seed'])
+            if not np.all(train[blocks]):
+                raise ValueError('The diffuse background sampled an evaluation block.')
+        else:
+            coarse, blocks = scatter(sampled), []
         parts = activity_components(sampled, coarse, valid_tiles, scene['centers'])
         modulation = apply_activity_calibration(parts, *gain_args)
+        if scatter is not None:
+            coarse = scatter(modulation)
         return coarse, blocks, modulation, dff
 
     source_copy = next(path for path in paths if path.name == fitted_sample.name)
     coarse, blocks, modulation, dff = prepare_activity(source_copy)
     with np.load(archived/'activity.npz', allow_pickle=False) as arrays:
         np.testing.assert_array_equal(dff, arrays['dff'])
-        np.testing.assert_array_equal(coarse, arrays['diffuse_tile_changes'])
+        np.testing.assert_allclose(coarse, arrays['diffuse_tile_changes'], rtol=3e-6, atol=5e-6)
         np.testing.assert_allclose(modulation, arrays['render_modulation'], rtol=3e-6, atol=1e-7)
         assert blocks == config['diffuse_source_blocks']
     print(f'Verified that the frozen recipe reproduces the original {source_copy.stem}.', flush=True)
@@ -152,15 +162,17 @@ def main():
                           calibration=str(calibration_path), calibration_sha256=calibration_sha)
         if (directory/'validation.json').exists():
             stored = json.loads((directory/'validation.json').read_text())
-            if stored['inputs'] != provenance or not (directory/'real_vs_synthetic.gif').is_file():
+            if stored['inputs'] != provenance:
                 raise ValueError(f'Existing output no longer matches its inputs: {directory}')
+            if not args.metrics_only and not (directory/'real_vs_synthetic.gif').is_file():
+                raise ValueError(f'The existing output was measured without GIF export: {directory}')
             return stored['comparison']
         selected, blocks, modulation, _ = prepare_activity(path)
 
         def render(index):
             broad = map_coordinates(selected[index], coords, order=1, mode='nearest')*support
             signal = (modulation[index] @ state['maps']).reshape(tissue.shape)
-            halo = halo_light(signal)
+            halo = state['spread_light'](signal)
             synthetic, _, _ = render_flash_frame(state, index, signal+halo, halo,
                                                  config['diffuse_gain']*broad, baselines,
                                                  config.get('grain_correction'))
@@ -172,7 +184,7 @@ def main():
             stage = Path(temporary)/directory.name
             stage.mkdir()
             movie = stage/'real_vs_synthetic.gif'
-            writer = make_gif(movie,(meta['width'],2*meta['panel_height']))
+            writer = None if args.metrics_only else make_gif(movie,(meta['width'],2*meta['panel_height']))
             rows, check = [], {}
             try:
                 with ThreadPoolExecutor(max_workers=args.workers) as workers:
@@ -183,21 +195,24 @@ def main():
                             writer.stdin.write(image.tobytes())
                             if i in previews:
                                 check[i] = image
-                finish_gif(writer,movie,len(indices))
+                if writer is not None:
+                    finish_gif(writer,movie,len(indices))
             finally:
-                if writer.poll() is None:
+                if writer is not None and writer.poll() is None:
                     writer.kill()
                     writer.wait()
-            with Image.open(movie) as gif:
-                for index,image in check.items():
-                    gif.seek(indices.index(index))
-                    error = np.abs(np.asarray(gif.convert('L')).astype(np.int16)-image).max()
-                    if error > 1:
-                        raise ValueError(f'Preview differs at frame {index} by {error} display levels.')
+            if writer is not None:
+                with Image.open(movie) as gif:
+                    for index,image in check.items():
+                        gif.seek(indices.index(index))
+                        error = np.abs(np.asarray(gif.convert('L')).astype(np.int16)-image).max()
+                        if error > 1:
+                            raise ValueError(f'Preview differs at frame {index} by {error} display levels.')
             _, metrics = evaluate(rows, held, scene['centers'], edges, low, high)
             record = dict(inputs=provenance, comparison=metrics, diffuse_source_blocks=blocks,
                           same_detector_noise_seeds=True, photometry_frames=int(held.sum()),
-                          measured_frames=len(rows), gif_frames=len(indices), playback_fps=3)
+                          measured_frames=len(rows), gif_frames=len(indices) if writer is not None else 0,
+                          playback_fps=3 if writer is not None else None)
             (stage/'validation.json').write_text(json.dumps(record,indent=2,allow_nan=False)+'\n')
             stage.rename(directory)
         return metrics
