@@ -5,3 +5,6 @@ __pycache__/
 /output/
 /outputs/
 /data/
+/video_generator/results/**
+!/video_generator/results/**/
+!/video_generator/results/**/README.md
