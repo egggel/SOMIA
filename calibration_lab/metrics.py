@@ -17,9 +17,10 @@ from simcalc_zebrafish_pipeline.soma_shell_model import normalize_profiles
 from .spatial_metrics import (PIXEL_LAGS, image_statistics, nearest_curve,
                               shell_statistics, tissue_windows)
 
-REAL = '#226789'
-SYNTH = '#b64d2e'
-BASE = '#686191'
+REAL = '#202020'
+SYNTH = '#D55E00'
+BASE = '#0072B2'
+LINESTYLES = {REAL: '-', BASE: '-', SYNTH: '-'}
 RENDERS = (('image', BASE, 'Базовый'), ('image_structured', SYNTH, 'Структурированный'))
 GROUPS = ('Рабочая медиана', 'Первая и вторая половины', 'Смешанные подвыборки')
 COLORS = (REAL, '#76529c', '#208068')
@@ -70,19 +71,20 @@ def ecdf(axis, values, color, name):
     values = np.sort(values)
     if len(values):
         axis.step(values, np.arange(1, len(values)+1)/len(values), where='post',
-                  color=color, label=f'{name} (n={len(values)})')
+                  color=color, linestyle=LINESTYLES.get(color, '-'), label=f'{name} (n={len(values)})')
 
 
 def shell_curves(axis, radii, curves, color, name):
     if len(curves):
         low, median, high = np.percentile(curves, [25, 50, 75], axis=0)
-        axis.fill_between(radii, low, high, color=color, alpha=.16)
-        axis.plot(radii, median, color=color, label=f'{name} (n={len(curves)})')
+        axis.fill_between(radii, low, high, color=color, alpha=.06)
+        axis.plot(radii, median, color=color, linestyle=LINESTYLES.get(color, '-'),
+                  linewidth=2.8 if color == REAL else 1.8, label=f'{name} (n={len(curves)})')
 
 
 def comparison_curve(axis, x, real, synthetic, color, name):
     if real is not None and np.isfinite(real).any():
-        axis.plot(x, real, 'o-', color=color, label=name)
+        axis.plot(x, real, marker='o', linestyle=LINESTYLES.get(color, '-'), color=color, label=name)
     # Each scene contributes a curve. Sparse bins can be absent in some scenes.
     bands = np.full((3, len(x)), np.nan)
     for i, column in enumerate(np.asarray(synthetic).T):
@@ -91,8 +93,8 @@ def comparison_curve(axis, x, real, synthetic, color, name):
             bands[:, i] = np.percentile(finite, [25, 50, 75])
     low, median, high = bands
     if np.isfinite(median).any():
-        axis.fill_between(x, low, high, color=color, alpha=.14)
-        axis.plot(x, median, 'o-', color=color, label=name)
+        axis.fill_between(x, low, high, color=color, alpha=.06)
+        axis.plot(x, median, marker='o', linestyle=LINESTYLES.get(color, '-'), color=color, label=name)
 
 
 def write_metrics(folder, attempt):
@@ -184,7 +186,7 @@ def write_metrics(folder, attempt):
         for ax, signal, key, title in zip((grid[1, 1], grid[2, 0]), (diameters, aspects),
                                           ('equivalent_diameter_px', 'aspect_ratio'),
                                           ('Эквивалентный диаметр, px', 'Отношение осей')):
-            ecdf(ax, [row[key] for row in real], REAL, 'Ручные контуры')
+            ecdf(ax, [row[key] for row in real], REAL, 'Реальные сомы')
             ecdf(ax, signal, SYNTH, 'Нарисованные сомы')
             ax.set(xlabel=title, ylabel='Доля сом')
 
@@ -206,7 +208,7 @@ def write_metrics(folder, attempt):
             missing(nearest, 'Недостаточно данных о ближайших соседях')
 
         for i, ax in enumerate((grid[3, 1], grid[4, 0])):
-            sources = [(real_shell, REAL, 'Ручные контуры')]
+            sources = [(real_shell, REAL, 'Реальные сомы')]
             for key, color, name in RENDERS:
                 curves = [row[0] for row in shells[key] if row[0] is not None]
                 if curves:

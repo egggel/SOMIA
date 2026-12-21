@@ -42,16 +42,18 @@ def crop_windows(tissue, reviewed):
 def comparison_previews(output, reference, synthetic, tissue, reviewed):
     common = np.percentile(reference, [1, 99.5])
     windows = crop_windows(tissue, reviewed)
+    transpose = reference.shape[0] > reference.shape[1]
     for p5_p95 in (False, True):
         def render(image):
+            image = image.T if transpose else image
             return display(image, np.percentile(image, [5, 95]) if p5_p95 else common)
 
         suffix = '-p5-p95' if p5_p95 else ''
         # Match the horizontal orientation of the annotation editors.
-        height, width = reference.T.shape
+        height, width = render(reference).height, render(reference).width
         full = Image.new('L', (2*width+8, height), 48)
         for column, image in enumerate((reference, synthetic)):
-            full.paste(render(image.T), (column*(width+8), 0))
+            full.paste(render(image), (column*(width+8), 0))
         full.save(output/f'scene{suffix}.png')
 
         size = reference[windows[0]].shape[0]
@@ -59,5 +61,5 @@ def comparison_previews(output, reference, synthetic, tissue, reviewed):
         samples = Image.new('L', (2*size+gap, len(windows)*(size+gap)-gap), 48)
         for row, window in enumerate(windows):
             for column, image in enumerate((reference, synthetic)):
-                samples.paste(render(image[window].T), (column*(size+gap), row*(size+gap)))
+                samples.paste(render(image[window]), (column*(size+gap), row*(size+gap)))
         samples.save(output/f'crops{suffix}.png')

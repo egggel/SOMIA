@@ -6,6 +6,11 @@ header p { margin-top: .4rem; color: #4c656a; }
 .line, nav { display: flex; align-items: center; gap: .75rem; flex-wrap: wrap; }
 input, button, select { font: inherit; border: 1px solid #a7bbbb; border-radius: 6px; padding: .5rem .75rem; }
 #projects { max-width: min(68vw, 36rem); }
+#server-picker { margin-top: 1rem; }
+#server-file-form { margin-top: .75rem; }
+#server-path { flex: 1 1 24rem; min-width: 0; }
+#server-files { width: 100%; margin-top: .5rem; background: white; }
+#server-location { margin: .4rem 0; color: #4c656a; overflow-wrap: anywhere; }
 button { cursor: pointer; background: #17665b; color: white; border-color: #17665b; }
 button:disabled { opacity: .6; cursor: wait; }
 nav button { background: #fff; color: #284b50; border-color: #a7bbbb; }

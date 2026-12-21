@@ -4,6 +4,7 @@ const canvas = byId('image');
 const context = canvas.getContext('2d');
 let base, image, crops, previewBase, activeStep, reviewPoll;
 let saveQueue = Promise.resolve();
+let centerCropsVersion = 0, legacyCenterCrops = [];
 
 async function request(path, body) {
   const response = await fetch(path, body === undefined ? {} : {
@@ -27,9 +28,12 @@ function showStep(active) {
     button.setAttribute('aria-current', step === active ? 'step' : 'false');
   }
   const frame = byId(active).querySelector('iframe');
-  if (active === 'refinement') refreshReview();
+  if (active === 'refinement') { refreshReview(); refreshTrainingDevices(); }
   if (frame && active !== 'refinement' && !frame.hasAttribute('src')) frame.src = base + active + '/';
-  if (active === 'centers') drawCrop();
+  if (active === 'centers') {
+    if (centerCropsVersion) drawCrop();
+    else refreshCenterCrops();
+  }
 }
 
 for (const button of steps) button.onclick = () => {
@@ -64,7 +68,7 @@ function saveDraft() {
   if (!base || !crops) return;
   const project = base;
   const draft = {
-    updated: Date.now(), crops, step: activeStep, cropIndex: byId('crop').selectedIndex,
+    updated: Date.now(), crops, centerCropsVersion, step: activeStep, cropIndex: byId('crop').selectedIndex,
     count: byId('count').value, seed: byId('seed').value, grow_somas: byId('grow-somas').checked, normalize: byId('p5-p95').checked
   };
   const snapshot = JSON.stringify(draft);
@@ -85,8 +89,63 @@ async function listProjects() {
 }
 
 function busy(value) {
-  for (const id of ['projects', 'choose']) byId(id).disabled = value;
+  for (const id of ['projects', 'choose', 'server-path', 'server-files', 'browse-server', 'open-server']) {
+    byId(id).disabled = value;
+  }
 }
+
+async function browseServer(path) {
+  const listing = await request('/files' + (path ? '?path=' + encodeURIComponent(path) : ''));
+  const select = byId('server-files');
+  select.replaceChildren();
+  if (listing.parent) {
+    const option = new Option('../', listing.parent);
+    option.dataset.directory = 'true';
+    select.add(option);
+  }
+  for (const entry of listing.entries) {
+    const option = new Option(entry.name + (entry.directory ? '/' : ''), entry.path);
+    option.dataset.directory = String(entry.directory);
+    select.add(option);
+  }
+  select.value = listing.selected || '';
+  byId('server-path').value = listing.selected || listing.path;
+  byId('server-location').textContent = listing.path;
+}
+
+async function openServerFile(path) {
+  busy(true);
+  status('Подготавливаем TIFF с сервера…');
+  try {
+    const data = await request('/prepare', {path});
+    await listProjects();
+    await openProject(data.job);
+  } catch (error) {
+    status(error.message, true);
+  } finally {
+    busy(false);
+  }
+}
+
+byId('browse-server').onclick = () => {
+  browseServer(byId('server-path').value.trim()).catch(error => status(error.message, true));
+};
+byId('server-files').onchange = event => {
+  if (event.target.value) byId('server-path').value = event.target.value;
+};
+byId('server-files').ondblclick = event => {
+  const option = event.currentTarget.selectedOptions[0];
+  if (!option) return;
+  if (option.dataset.directory === 'true') {
+    browseServer(option.value).catch(error => status(error.message, true));
+  } else {
+    openServerFile(option.value);
+  }
+};
+byId('server-file-form').onsubmit = event => {
+  event.preventDefault();
+  openServerFile(byId('server-path').value.trim());
+};
 
 function initialCrops(reference, soma) {
   const size = Math.min(64, reference.width, reference.height);
@@ -102,6 +161,39 @@ function initialCrops(reference, soma) {
   return result.length ? result.slice(0, 30) : [{x: 0, y: 0, width: size, height: size, points: [], reviewed: false}];
 }
 
+async function refreshCenterCrops() {
+  const project = base;
+  byId('refresh-center-crops').disabled = byId('crop').disabled = true;
+  canvas.style.pointerEvents = 'none';
+  try {
+    const suggested = await request(project + 'center-crops');
+    if (base !== project) return;
+    const sameBounds = (a, b) => ['x', 'y', 'width', 'height'].every(key => a[key] === b[key]);
+    const retained = crops.filter(crop => crop.points.length || crop.holdout ||
+      (crop.reviewed && (centerCropsVersion || !legacyCenterCrops.some(old => sameBounds(old, crop)))));
+    for (const crop of suggested.crops) {
+      const overlap = retained.some(other => crop.x < other.x+other.width && other.x < crop.x+crop.width &&
+        crop.y < other.y+other.height && other.y < crop.y+crop.height);
+      if (!overlap && retained.length < 30) retained.push(crop);
+    }
+    if (!retained.length) throw new Error('Не найдены кропы внутри ткани. Проверьте разметку фона.');
+    crops = retained;
+    centerCropsVersion = 1;
+    byId('crop').replaceChildren(...crops.map((_, i) => new Option('Кроп ' + (i+1), i)));
+    drawCrop();
+    saveDraft();
+    status('Кропы подобраны внутри ткани. Размеченные центры сохранены.');
+  } catch (error) {
+    if (base === project) status(error.message, true);
+  } finally {
+    if (base === project) {
+      byId('refresh-center-crops').disabled = byId('crop').disabled = false;
+      canvas.style.pointerEvents = '';
+    }
+  }
+}
+byId('refresh-center-crops').onclick = refreshCenterCrops;
+
 async function openProject(token, requestedStep) {
   busy(true);
   clearTimeout(reviewPoll);
@@ -112,17 +204,23 @@ async function openProject(token, requestedStep) {
   crops = null;
   history.replaceState(null, '', '/#' + token);
   try {
-    const state = await waitFor(base, 'preparing');
+    const state = await waitFor(base, 'preparing', () => status('Строим медианное изображение…'));
     const [reference, soma, stored] = await Promise.all([
-      loadImage(base + 'reference.png'), request(base + 'soma/api/annotations'), request(base + 'draft')
+      loadImage(base + 'center-reference.png'), request(base + 'soma/api/annotations'), request(base + 'draft')
     ]);
+    const [height, width] = soma.dataset.shape_yx;
+    if (reference.width !== width || reference.height !== height) {
+      throw new Error('Изображение для центров должно совпадать с размером исходного кадра.');
+    }
     let draft = stored;
     try {
       const local = JSON.parse(localStorage.getItem(draftKey(base)));
       if (local && local.updated > (stored.updated || 0)) draft = local;
     } catch {}
     image = reference;
-    crops = draft.crops || initialCrops(reference, soma);
+    crops = draft.crops || [];
+    centerCropsVersion = draft.centerCropsVersion || 0;
+    legacyCenterCrops = initialCrops(reference, {crops: soma.crops.filter(crop => !crop.custom)});
     if (!draft.crops && draft.reviewed) {
       for (const saved of draft.reviewed) {
         const index = crops.findIndex(crop => ['x', 'y', 'width', 'height'].every(key => crop[key] === saved[key]));
@@ -142,7 +240,7 @@ async function openProject(token, requestedStep) {
     byId('projects').value = token;
     byId('workflow').hidden = false;
     const fallback = ['done', 'generating'].includes(state.stage) ? 'generate' : 'soma';
-    showStep(requestedStep === 'generate' ? requestedStep :
+    showStep(steps.some(button => button.dataset.step === requestedStep) ? requestedStep :
       steps.some(button => button.dataset.step === draft.step) ? draft.step : fallback);
     if (draft !== stored) saveDraft();
     if (state.stage === 'done') showResult(state);
@@ -184,18 +282,29 @@ function selectedCrop() {
   return crops[Number(byId('crop').value)];
 }
 
+function centerViewXY(x, y) {
+  return image.height > image.width ? [y, x] : [x, y];
+}
+
 function drawCrop() {
   const crop = selectedCrop();
+  if (!crop) return;
   const scale = 6;
-  canvas.width = crop.width * scale;
-  canvas.height = crop.height * scale;
+  const [width, height] = centerViewXY(crop.width, crop.height);
+  canvas.width = width * scale;
+  canvas.height = height * scale;
   context.imageSmoothingEnabled = false;
-  context.drawImage(image, crop.x, crop.y, crop.width, crop.height, 0, 0, canvas.width, canvas.height);
+  context.save();
+  if (image.height > image.width) context.transform(0, 1, 1, 0, 0, 0);
+  context.drawImage(image, crop.x, crop.y, crop.width, crop.height,
+                    0, 0, crop.width*scale, crop.height*scale);
+  context.restore();
   context.strokeStyle = '#6affcd';
   context.lineWidth = 2;
   for (const [x, y] of crop.points) {
     context.beginPath();
-    context.arc((x-crop.x+.5)*scale, (y-crop.y+.5)*scale, 5, 0, 2*Math.PI);
+    const [u, v] = centerViewXY(x-crop.x+.5, y-crop.y+.5);
+    context.arc(u*scale, v*scale, 5, 0, 2*Math.PI);
     context.stroke();
   }
   byId('holdout').checked = Boolean(crop.holdout);
@@ -216,9 +325,13 @@ byId('reviewed').onchange = event => {
 };
 canvas.onclick = event => {
   const crop = selectedCrop();
+  if (!crop) return;
   const bounds = canvas.getBoundingClientRect();
-  const x = Math.min(crop.width-1, Math.floor((event.clientX-bounds.left)*crop.width/bounds.width)) + crop.x;
-  const y = Math.min(crop.height-1, Math.floor((event.clientY-bounds.top)*crop.height/bounds.height)) + crop.y;
+  const [width, height] = centerViewXY(crop.width, crop.height);
+  const [u, v] = centerViewXY((event.clientX-bounds.left)*width/bounds.width,
+                            (event.clientY-bounds.top)*height/bounds.height);
+  const x = Math.max(0, Math.min(crop.width-1, Math.floor(u))) + crop.x;
+  const y = Math.max(0, Math.min(crop.height-1, Math.floor(v))) + crop.y;
   const index = crop.points.findIndex(([px, py]) => Math.hypot(px-x, py-y) <= 1.5);
   if (index < 0) crop.points.push([x, y]);
   else crop.points.splice(index, 1);
@@ -333,6 +446,8 @@ async function refreshReview() {
     const working = state.stage === 'working';
     const hasRun = job.stage === 'done' || (job.stage === 'fit_error' && job.previous_attempt);
     const disabled = working || !hasRun;
+    byId('training-device').disabled = working;
+    byId('refresh-training-devices').disabled = working;
     byId('train-review').disabled = byId('import-review').querySelector('button').disabled = disabled;
     byId('review-status').textContent = state.message && state.stage !== 'done' ? state.message
       : !hasRun ? 'Сначала завершите генерацию.' : '';
@@ -362,7 +477,21 @@ async function startReview(route, body) {
   }
 }
 
-byId('train-review').onclick = () => startReview('train-review', {});
+async function refreshTrainingDevices() {
+  const select = byId('training-device');
+  const previous = select.dataset.loaded ? select.value : null;
+  try {
+    const data = await request('/training-devices');
+    select.replaceChildren(new Option('CPU (медленно)', '-1'), ...data.devices.map(device =>
+      new Option('GPU ' + device.id + ' · ' + device.name + ' · свободно ' +
+        (device.free_mb/1024).toFixed(1) + '/' + (device.total_mb/1024).toFixed(1) +
+        ' ГБ · загрузка ' + device.utilization + '%', device.id)));
+    select.value = [...select.options].some(option => option.value === previous) ? previous : data.recommended;
+    select.dataset.loaded = 'true';
+  } catch (error) { byId('review-status').textContent = error.message; }
+}
+byId('refresh-training-devices').onclick = refreshTrainingDevices;
+byId('train-review').onclick = () => startReview('train-review', {device: byId('training-device').value});
 byId('import-review').onsubmit = event => {
   event.preventDefault();
   startReview('import-review', {path: byId('prediction-path').value});
@@ -408,6 +537,7 @@ for (const type of ['scene', 'crops']) {
 async function init() {
   try {
     await listProjects();
+    await browseServer().catch(error => status(error.message, true));
     const token = location.hash.slice(1);
     if (/^[0-9a-f]{32}$/.test(token)) await openProject(token, new URLSearchParams(location.search).get('step'));
   } catch (error) {

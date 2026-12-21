@@ -1,7 +1,7 @@
 const byId = id => document.getElementById(id);
 const endpoint = location.pathname + '/data';
 const controls = new Map();
-const colors = ['#77dded', '#cabffa', '#ffb38a'];
+const colors = ['#ffffff', '#56B4E9', '#E69F00'];
 const storageKey = 'somia-light:' + location.pathname;
 let scene, crop, pending = false, revision = 0, timer;
 
@@ -40,9 +40,10 @@ function setCrop(y, x, size) {
   crop = [y, x, h, w];
   byId('y').value = y;
   byId('x').value = x;
+  const t = scene.display_transpose;
   Object.assign(byId('rectangle').style, {
-    top: 100*y/height + '%', left: 100*x/width + '%',
-    height: 100*h/height + '%', width: 100*w/width + '%',
+    top: 100*(t ? x/width : y/height) + '%', left: 100*(t ? y/height : x/width) + '%',
+    height: 100*(t ? w/width : h/height) + '%', width: 100*(t ? h/height : w/width) + '%',
   });
 }
 
@@ -156,7 +157,7 @@ function profile(stats) {
     c.beginPath();
     c.strokeStyle = colors[index];
     c.lineWidth = 2.5;
-    if (index === 1) c.setLineDash([6, 5]);
+    c.setLineDash([]);
     profile.radius.forEach((r, i) => {
       if (i === 0) c.moveTo(x(r), y(profile.adu[i]));
       else c.lineTo(x(r), y(profile.adu[i]));
@@ -228,8 +229,10 @@ async function init() {
     const bounds = byId('overview').getBoundingClientRect();
     const size = Number(byId('size').value);
     dropdown.value = 'custom';
-    setCrop((event.clientY-bounds.top)*scene.shape[0]/bounds.height-size/2,
-            (event.clientX-bounds.left)*scene.shape[1]/bounds.width-size/2, size);
+    const sx = (event.clientX-bounds.left)/bounds.width;
+    const sy = (event.clientY-bounds.top)/bounds.height;
+    setCrop((scene.display_transpose ? sx : sy)*scene.shape[0]-size/2,
+            (scene.display_transpose ? sy : sx)*scene.shape[1]-size/2, size);
     queueRender();
   };
   for (const id of ['x','y','size']) byId(id).onchange = () => {

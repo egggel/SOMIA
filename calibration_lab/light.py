@@ -53,8 +53,8 @@ def load_preset(path):
     return settings
 
 
-def png(image, limits, *, overview=False):
-    result = display(image, limits)
+def png(image, limits, *, overview=False, transpose=False):
+    result = display(image.T if transpose else image, limits)
     if overview:
         result.thumbnail((480, 320))
     stream = BytesIO()
@@ -138,11 +138,14 @@ class LightPreview:
             if complete_profiles((*start, *size), self.real_geometry).any():
                 default_crop = index
                 break
-        return dict(shape=self.reference.shape, seed=str(self.seed), noise=self.noise is not None,
+        transpose = self.reference.shape[0] > self.reference.shape[1]
+        return dict(shape=self.reference.shape, display_transpose=transpose,
+                    seed=str(self.seed), noise=self.noise is not None,
                     defaults=self.defaults, crops=self.crops, default_crop=default_crop,
                     controls=[dict(name=key, label=label, min=lo, max=hi, step=step, unit=unit)
                               for key, label, lo, hi, step, _, unit in CONTROLS],
-                    overview=png(self.reference, np.percentile(self.reference, [2, 99]), overview=True))
+                    overview=png(self.reference, np.percentile(self.reference, [2, 99]),
+                                 overview=True, transpose=transpose))
 
     def light(self, crop, config):
         y, x, h, w = crop
@@ -240,7 +243,9 @@ class LightPreview:
                 use = np.asarray(target['radius']) <= 1.5
                 residual = np.asarray(result['profile']['adu']) - target['adu']
                 result['profile_error'] = float(np.sqrt(np.mean(residual[use]**2)))
-        return dict(images=[png(image, limits) for image in values], stats=stats, settings=settings)
+        transpose = self.reference.shape[0] > self.reference.shape[1]
+        return dict(images=[png(image, limits, transpose=transpose) for image in values],
+                    stats=stats, settings=settings)
 
 
 def complete_profiles(crop, geometry):

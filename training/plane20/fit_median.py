@@ -117,6 +117,20 @@ def fit_shell(image, rows):
                 gain_jitter_sd=float(np.sqrt(max(0., variance-shared)))), contrast[visible]
 
 
+def tissue_support(image, exclusion):
+    """Use the same tissue domain for crop suggestions and density calibration."""
+    envelope = gaussian_filter(image.astype(np.float32), 12)
+    floor = float(np.percentile(image[exclusion] if exclusion.any() else image, 10))
+    separation = max(1., .15 * (np.percentile(envelope, 90)-floor))
+    tissue = binary_fill_holes(envelope > floor+separation)
+    components, _ = label(tissue)
+    sizes = np.bincount(components.ravel())
+    sizes[0] = 0
+    tissue &= sizes[components] >= 25
+    support = tissue & ~exclusion
+    return envelope, floor, tissue, support
+
+
 def fit_profile(image, soma_doc, region_doc, crops, path, *, intensity_noise=None, grow_somas=False):
     rows = [measure(item['points_xy']) for item in soma_doc['annotations']
             if item['confidence'] == 'confident' and not item['truncated']]
@@ -126,15 +140,7 @@ def fit_profile(image, soma_doc, region_doc, crops, path, *, intensity_noise=Non
     exclusion = compute_mask(image.astype(np.float32), region_doc)
     if not exclusion.any():
         raise ValueError('Отметьте и сохраните хотя бы одну область без сом.')
-    envelope = gaussian_filter(image.astype(np.float32), 12)
-    floor = float(np.percentile(image[exclusion], 10))
-    separation = max(1., .15 * (np.percentile(envelope, 90)-floor))
-    tissue = binary_fill_holes(envelope > floor+separation)
-    components, _ = label(tissue)
-    sizes = np.bincount(components.ravel())
-    sizes[0] = 0
-    tissue &= sizes[components] >= 25
-    support = tissue & ~exclusion
+    envelope, floor, tissue, support = tissue_support(image, exclusion)
     if not support.any():
         raise ValueError('После исключения фона не осталось области для размещения сом.')
 

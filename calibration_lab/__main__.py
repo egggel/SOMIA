@@ -9,7 +9,7 @@ from pathlib import Path
 import re
 import shutil
 import threading
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 import uuid
 import webbrowser
 import zipfile
@@ -24,13 +24,15 @@ from . import annotate_regions, annotate_somas
 from .preview import PREVIEW_NAMES, comparison_previews
 from .metrics import write_heldout_metrics, write_metrics
 from .light import arrays, load_preset, open_manifest, open_run
-from .refinement import intersects, prepare_review, refinement_input, train_and_predict
+from .refinement import intersects, prepare_review, refinement_input, train_and_predict, training_devices
+from .center_crops import suggest_center_crops
 
 WEB = Path(__file__).resolve().parent
 ROOT = WEB.parent
 METRICS_LOCK = threading.Lock()
 TRAINING_LOCK = threading.Lock()
 METRICS_MTIME = max((WEB/name).stat().st_mtime for name in ('metrics.py', 'spatial_metrics.py'))
+PREVIEW_MTIME = (WEB/'preview.py').stat().st_mtime
 OUTPUT = ROOT/'outputs/calibration_lab'
 ASSETS = {
     'soma': {'index.html', 'style.css', 'app.js', 'geometry.mjs', 'assets/frame.bin', 'assets/dataset.json'},
@@ -43,6 +45,31 @@ def write_json(path, value):
     temp = path.with_suffix('.tmp')
     temp.write_text(json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False)+'\n')
     temp.replace(path)
+
+
+def server_files(path):
+    """List accessible folders and TIFFs without copying server-side data."""
+    path = Path(path).expanduser().resolve(strict=True)
+    selected = None
+    if path.is_file():
+        if path.suffix.lower() not in ('.tif', '.tiff'):
+            raise ValueError('Выберите TIFF или папку с TIFF.')
+        selected, path = str(path), path.parent
+    if not path.is_dir():
+        raise ValueError('Укажите папку на сервере.')
+    entries = []
+    for item in path.iterdir():
+        if item.name.startswith('.'):
+            continue
+        try:
+            directory = item.is_dir()
+            if directory or (item.is_file() and item.suffix.lower() in ('.tif', '.tiff')):
+                entries.append(dict(name=item.name, path=str(item), directory=directory))
+        except OSError:
+            continue
+    entries.sort(key=lambda item: (not item['directory'], item['name'].casefold()))
+    return dict(path=str(path), parent=str(path.parent) if path.parent != path else None,
+                selected=selected, entries=entries)
 
 
 def prepare_job(folder, source, *, source_name=None):
@@ -249,8 +276,14 @@ class Handler(BaseHTTPRequestHandler):
             shutil.copyfileobj(stream, self.wfile)
 
     def trusted(self):
-        host = f'127.0.0.1:{self.server.server_port}'
-        return self.headers.get('Host') == host and self.headers.get('Origin') in (None, 'http://'+host)
+        host = self.headers.get('Host', '')
+        # IDE forwarding can use a different local port from the server's port.
+        local = re.fullmatch(r'(?:127\.0\.0\.1|localhost|\[::1\]):([0-9]{1,5})', host)
+        allowed = bool(local and 0 < int(local[1]) <= 65535
+                       and self.headers.get('Origin') in (None, 'http://'+host))
+        if not allowed:
+            self.log_message('Rejected local request: Host=%r Origin=%r', host, self.headers.get('Origin'))
+        return allowed
 
     def route(self):
         return urlsplit(self.path).path
@@ -288,6 +321,9 @@ class Handler(BaseHTTPRequestHandler):
         if not self.trusted():
             self.send_error(403)
             return
+        if self.route() == '/training-devices':
+            self.respond(training_devices())
+            return
         if self.route() in ('/', '/app.js', '/style.css', '/light.js', '/light.css'):
             self.serve(WEB/('index.html' if self.route() == '/' else self.route()[1:]))
             return
@@ -321,6 +357,14 @@ class Handler(BaseHTTPRequestHandler):
                             for token, job in self.server.jobs.items()]
             self.respond(projects)
             return
+        if self.route() == '/files':
+            try:
+                query = parse_qs(urlsplit(self.path).query)
+                path = query.get('path', [str(getattr(self.server, 'browse_directory', ROOT))])[0]
+                self.respond(server_files(path))
+            except (OSError, ValueError) as error:
+                self.respond(dict(error=str(error)), 400)
+            return
         saved = re.fullmatch(r'/jobs/([0-9a-f]{32})/(run-[0-9a-f]{32})/([a-z0-9.-]+)', self.route())
         if saved:
             job_id, run_id, filename = saved.groups()
@@ -334,7 +378,8 @@ class Handler(BaseHTTPRequestHandler):
                     lock = METRICS_LOCK if filename.endswith('metrics.png') else self.server.lock
                     with lock:
                         cached = attempt/filename
-                        if not cached.is_file() or (filename.endswith('metrics.png') and
+                        if not cached.is_file() or (filename in PREVIEW_NAMES and
+                                                    cached.stat().st_mtime < PREVIEW_MTIME) or (filename.endswith('metrics.png') and
                                                     cached.stat().st_mtime < METRICS_MTIME):
                             if filename == 'metrics.png':
                                 write_metrics(folder, attempt)
@@ -348,6 +393,14 @@ class Handler(BaseHTTPRequestHandler):
                 return
         job, folder, route = self.job_route()
         if job is not None:
+            if route == 'center-crops':
+                try:
+                    reference = tifffile.imread(folder/'reference.tiff')
+                    regions = json.loads((folder/'region.json').read_text())
+                    self.respond(dict(crops=suggest_center_crops(reference, regions)))
+                except (OSError, ValueError, KeyError) as error:
+                    self.respond(dict(error=str(error)), 400)
+                return
             if route == 'refinement':
                 with self.server.lock:
                     state = job.get('refinement')
@@ -399,6 +452,10 @@ class Handler(BaseHTTPRequestHandler):
             if route == 'reference.png':
                 self.serve(folder/route)
                 return
+            if route == 'center-reference.png':
+                alternate = folder/route
+                self.serve(alternate if alternate.is_file() else folder/'reference.png')
+                return
             kind, _, asset = route.partition('/')
             if kind in ASSETS:
                 if asset == 'api/annotations':
@@ -406,7 +463,8 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 asset = asset or 'index.html'
                 if asset in ASSETS[kind]:
-                    self.serve(folder/kind/asset)
+                    editor = annotate_somas if kind == 'soma' else annotate_regions
+                    self.serve(folder/kind/asset if asset.startswith('assets/') else editor.WEB/asset)
                     return
             if job['stage'] == 'done' and route in ('dataset.zip', 'report.json', 'example.tiff', *PREVIEW_NAMES):
                 self.serve(folder/job['attempt']/route)
@@ -462,7 +520,13 @@ class Handler(BaseHTTPRequestHandler):
                         predictions = Path(data['path']).expanduser().resolve(strict=True)
                         if not predictions.is_file() or predictions.suffix.lower() != '.npz':
                             raise ValueError('Укажите путь к NPZ с предсказаниями.')
-                    self.start_review(job, folder, run, predictions)
+                    device = None
+                    if predictions is None:
+                        available = training_devices()
+                        device = data.get('device', available['recommended'])
+                        if device not in {'-1', *(d['id'] for d in available['devices'])}:
+                            raise ValueError('Выбранная GPU недоступна. Обновите список устройств.')
+                    self.start_review(job, folder, run, predictions, device=device)
                     self.respond(dict(started=True), 202)
                     return
                 session, asset = self.review_route(folder, route)
@@ -579,11 +643,11 @@ class Handler(BaseHTTPRequestHandler):
                 job['completed'] = completed
         self.background(job, 'done', lambda: run(attempt, update))
 
-    def start_review(self, job, folder, run, predictions):
+    def start_review(self, job, folder, run, predictions, *, device=None):
         session = folder/f'review-{uuid.uuid4().hex}'
         session.mkdir()
         state = dict(stage='working', session=session.name, message='Готовим предложения…',
-                     training=predictions is None)
+                     training=predictions is None, device=device)
         completed = max(folder.glob('review-*/initial.json'), key=lambda path: path.stat().st_mtime, default=None)
         state['previous'] = completed.parent.name if completed else None
         job['refinement'] = state
@@ -604,7 +668,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     update('Ожидаем очередь обучения…')
                     with TRAINING_LOCK:
-                        source = train_and_predict(folder, run, session, update)
+                        source = train_and_predict(folder, run, session, update, device=device)
                 update('Подготавливаем кропы и контуры…')
                 doc = prepare_review(folder, run, source)
                 write_json(session/'annotations.json', doc)
@@ -668,6 +732,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--port', type=int, default=8767)
     parser.add_argument('--open', action='store_true')
+    parser.add_argument('--browse-dir', type=Path, default=ROOT,
+                        help='Initial folder for the server-side TIFF picker.')
     parser.add_argument('--light-source', type=Path, help='Local preview manifest at /light')
     parser.add_argument('--light-preset', type=Path, help='Apply saved light settings when generating scenes')
     parser.add_argument('--segmentation-source', type=Path,
@@ -675,11 +741,15 @@ def main():
     args = parser.parse_args()
     try:
         light_preset = load_preset(args.light_preset) if args.light_preset else None
+        browse_directory = args.browse_dir.expanduser().resolve(strict=True)
+        if not browse_directory.is_dir():
+            raise ValueError('--browse-dir must point to a directory.')
     except (ValueError, KeyError, OSError) as exc:
         parser.error(str(exc))
     with ThreadingHTTPServer(('127.0.0.1', args.port), Handler) as server:
         server.lock = threading.Lock()
         server.jobs = saved_projects()
+        server.browse_directory = browse_directory
         server.light_manifest = args.light_source.resolve(strict=True) if args.light_source else None
         server.light_preset = light_preset
         server.segmentation_source = (args.segmentation_source.resolve(strict=True)

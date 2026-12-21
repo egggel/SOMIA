@@ -1,5 +1,6 @@
 """Prepare model proposals for the existing Soma Lab editor."""
 import json
+import csv
 import math
 import os
 import shlex
@@ -21,18 +22,41 @@ def training_python():
     return os.environ.get('SOMIA_TRAINING_PYTHON', sys.executable)
 
 
-def train_and_predict(folder, run, session, update):
+def training_devices():
+    devices = []
+    try:
+        result = subprocess.run(['nvidia-smi', '--query-gpu=index,name,memory.free,memory.total,utilization.gpu',
+                                 '--format=csv,noheader,nounits'], capture_output=True, text=True,
+                                check=True, timeout=5)
+        for index, name, free, total, utilization in csv.reader(result.stdout.splitlines()):
+            devices.append(dict(id=index.strip(), name=name.strip(), free_mb=int(free),
+                                total_mb=int(total), utilization=int(utilization)))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        devices = []
+    recommended = max(devices, key=lambda d: d['free_mb'], default=None)
+    return dict(devices=devices, recommended=recommended['id'] if recommended else '-1')
+
+
+def train_and_predict(folder, run, session, update, *, device=None):
     python = training_python()
     seed = str(json.loads((run/'report.json').read_text())['seed'])
     log_path = session/'training.log'
 
     def command(*args):
         argv = [python, *map(str, args)]
+        env = os.environ.copy()
+        # Training uses one device; scene generation and soma detection use CPU.
+        visible = env.get('CUDA_VISIBLE_DEVICES', '0')
+        gpu = device if device is not None else env.get('SOMIA_TRAINING_GPU', visible.split(',')[0])
+        env['CUDA_VISIBLE_DEVICES'] = gpu if args[:2] == ('-m', 'training.plane20.train_center_mask') else '-1'
+        if ',' in env['CUDA_VISIBLE_DEVICES']:
+            raise ValueError('SOMIA_TRAINING_GPU должен задавать одну GPU.')
         with log_path.open('ab') as log:
             log.write((shlex.join(argv)+'\n').encode())
+            log.write(('CUDA_VISIBLE_DEVICES='+env['CUDA_VISIBLE_DEVICES']+'\n').encode())
             log.flush()
             subprocess.run(argv, cwd=Path(__file__).resolve().parents[1],
-                           stdout=log, stderr=subprocess.STDOUT, check=True)
+                           stdout=log, stderr=subprocess.STDOUT, env=env, check=True)
 
     try:
         update('Генерируем обучающие сцены…')
